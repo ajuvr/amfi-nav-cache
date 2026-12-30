@@ -1,1 +1,44 @@
+name: Daily AMFI NAV Update
+
+on:
+  schedule:
+    # Runs at 23:30 IST (18:00 UTC) every day after AMFI updates NAVs
+    - cron: '0 18 * * *'
+  workflow_dispatch: # Allows you to trigger it manually from the Actions tab
+
+permissions:
+  contents: write
+
+jobs:
+  fetch-and-commit:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download AMFI NAVAll.txt
+        run: |
+          curl -f -L -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
+          "https://amfiindia.com" -o NAVAll.txt
+
+      # OPTIONAL: If you have a standalone script that builds rebalancer_cache.json
+      # from NAVAll.txt and api.mfapi.in, uncomment the lines below:
+      # - name: Install dependencies
+      #   run: pip install requests numpy pandas
+      # - name: Build rebalancer_cache.json
+      #   run: python build_cache.py
+
+      - name: Commit and push updated data
+        run: |
+          git config --local user.email "github-actions[bot]@https://github.com"
+          git config --local user.name "github-actions[bot]"
+          git add NAVAll.txt
+          # git add rebalancer_cache.json
+          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: update AMFI NAV data" && git push)
 
