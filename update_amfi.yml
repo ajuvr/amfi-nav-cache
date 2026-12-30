@@ -1,0 +1,45 @@
+name: Daily AMFI NAV Update
+
+on:
+  schedule:
+    - cron: '15 18 * * 1-5'   # 23:45 IST
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-cache:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - run: pip install flask
+
+      - name: Build rebalancer_cache.json
+        run: |
+          out=$(python rebalancer.py refresh)
+          echo "$out"
+          [[ "$out" == ok* ]]   # fail the job if the refresh reported an error
+
+      - name: Commit and push cache
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add rebalancer_cache.json
+          git diff --cached --quiet || { git commit -m "Update NAV cache" && git push; }
+
+      - name: Upload cache to PythonAnywhere
+        env:
+          PA_USER: ${{ secrets.PA_USER }}
+          PA_TOKEN: ${{ secrets.PA_TOKEN }}
+          PA_DIR: ${{ secrets.PA_DIR }}   # folder holding rebalancer.py, e.g. /home/yourname/mysite
+        run: |
+          curl --fail-with-body -sS \
+            -H "Authorization: Token $PA_TOKEN" \
+            -F "content=@rebalancer_cache.json" \
+            "https://www.pythonanywhere.com/api/v0/user/$PA_USER/files/path$PA_DIR/rebalancer_cache.json"
