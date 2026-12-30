@@ -17,38 +17,27 @@ Wire-up (app.py):
     from rebalancer import rebalancer_bp
     app.register_blueprint(rebalancer_bp)
 Nightly refresh (cron, ~23:30 IST, after AMCs publish):   python rebalancer.py refresh
-"""
 import json
 import math
 import os
 import re
 import sys
-import threading
 import time
 import traceback
-import urllib.parse
 import urllib.request
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
-from flask import Blueprint, jsonify, render_template, request
-
-# ----------------------------------------------------------------------------- config
 AMFI_NAV_URL = "https://amfiindia.com"
-MFAPI_BASE = "https://api.mfapi.in"
-CACHE_PATH = os.environ.get(
-    "RB_CACHE_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "rebalancer_cache.json"))
-RISK_FREE = float(os.environ.get("RB_RISK_FREE", "0.065"))      # annual, decimal
-BENCHMARK_CODE = os.environ.get("RB_BENCHMARK_CODE", "")        # optional explicit override
-ADMIN_TOKEN = os.environ.get("RB_ADMIN_TOKEN", "")              # enables POST /rebalancer/api/refresh
+MFAPI_BASE = "https://mfapi.in"
+CACHE_PATH = os.environ.get("RB_CACHE_PATH", "rebalancer_cache.json")
+RISK_FREE = float(os.environ.get("RB_RISK_FREE", "0.065"))
+BENCHMARK_CODE = os.environ.get("RB_BENCHMARK_CODE", "")
 LOOKBACK_DAYS = round(365.25 * 3)
-TOP_N = 10
-MAX_HOLDINGS = 25
-MAX_TARGETS = 40
-MIN_OBS = 100                                                   # weekly returns required for a regression
+MIN_OBS = 100
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
-SECTOR_SCHEMA = 2                 # bump whenever SECTORS changes -> forces a re-tag from AMFI + analytics rebuild
-SECTORS = {                       # TOP sectors; first match wins; evaluated only for AMFI EQUITY schemes
+SECTOR_SCHEMA = 2
+SECTORS = {
     "Banking & Financial Services": r"\bbank|financial services|\bbfsi\b|\bfinancials?\b|\binsurance\b|\bnbfc\b",
     "IT & Technology":              r"technolog|\btech\b|digital|(?-i:\bIT\b)|\bsoftware\b",
     "Pharma & Healthcare":          r"pharma|health\s*care|\bmedical\b|\bbiotech|\bhospital",
@@ -60,13 +49,10 @@ SECTORS = {                       # TOP sectors; first match wins; evaluated onl
     "Defence":                      r"\bdefen[cs]e\b|\baerospace\b",
     "Realty":                       r"\brealty\b|real estate|\bhousing\b",
 }
-SECTOR_ORDER = list(SECTORS)       # tab / display order for the analytics headers
 _SECTOR_RX = {k: re.compile(v, re.I) for k, v in SECTORS.items()}
 _NOT_GROWTH = re.compile(r"idcw|dividend|payout|reinvest|bonus", re.I)
-
-
-_AMC_BANK = re.compile(r"\bbank of (india|baroda|maharashtra)\b", re.I)      # AMC brand, not a banking-sector fund
-
+_AMC_BANK = re.compile(r"\bbank of (india|baroda|maharashtra)\b", re.I)
+_BENCH_RX = re.compile(r"nifty\s*50(?!.*(next|equal|value|momentum|alpha|quality|low|volatility))", re.I)
 
 def sector_of(name, category):
     if not category or "equity" not in category.lower():
@@ -79,9 +65,7 @@ def sector_of(name, category):
             return sec
     return None
 
-
 def is_direct_growth(name, plan="", option=""):
-    """New AMFI layout has separate Plan / Option columns; old layout packs both into the name."""
     direct = ("direct" in plan.lower()) if plan else bool(re.search(r"direct", name, re.I))
     if option:
         growth = bool(re.search(r"growth", option, re.I)) and not _NOT_GROWTH.search(option)
@@ -89,44 +73,32 @@ def is_direct_growth(name, plan="", option=""):
         growth = bool(re.search(r"growth", name, re.I)) and not _NOT_GROWTH.search(name)
     return direct and growth
 
-
-# ----------------------------------------------------------------------------- http (patched in tests)
 def _http_get(url, timeout=40, retries=3):
     last = None
     for i in range(retries):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
                 return r.read()
-        except Exception as e:                     # noqa: BLE001
+        except Exception as e:
             last = e
             time.sleep(1.5 * (i + 1))
     raise last
 
-
 def _text(b):
-    """bytes or str -> str (tolerates patched/proxied HTTP layers that already return text)."""
     return b.decode("utf-8", "replace") if isinstance(b, (bytes, bytearray)) else str(b)
 
-
-# ----------------------------------------------------------------------------- AMFI universe
-_NEW_COLS = {"code": 0, "name": 3, "plan": 4, "opt": 5, "nav": 6, "date": 7}   # current AMFI layout (8 columns)
-_OLD_COLS = {"code": 0, "name": 3, "plan": None, "opt": None, "nav": 4, "date": 5}   # legacy layout (6 columns)
-
+_NEW_COLS = {"code": 0, "name": 3, "plan": 4, "opt": 5, "nav": 6, "date": 7}
+_OLD_COLS = {"code": 0, "name": 3, "plan": None, "opt": None, "nav": 4, "date": 5}
 
 def _cols_from_header(line):
     h = [x.strip().lower() for x in line.split(";")]
-
     def ix(key):
         return next((i for i, x in enumerate(h) if key in x), None)
     cols = {"code": ix("scheme code"), "name": ix("scheme name"), "plan": ix("plan"),
             "opt": ix("option"), "nav": ix("net asset value"), "date": ix("date")}
     return cols if None not in (cols["code"], cols["name"], cols["nav"], cols["date"]) else None
 
-
 def parse_navall(text):
-    """AMFI NAVAll.txt -> {code: {name, cat, amc, nav, date, g, s}}.
-    Column positions come from the header line; falls back to the 8-col or legacy 6-col layout.
-    g = direct + growth plan, s = theme tag (see SECTORS) or None. Zero/invalid NAVs are skipped."""
     out, cat, amc, cols = {}, None, None, None
     for raw in text.splitlines():
         line = raw.strip()
@@ -160,7 +132,7 @@ def parse_navall(text):
         else:
             amc = line
     seen = {}
-    for code, v in out.items():                                       # AMFI lists some schemes twice under one name
+    for code, v in out.items():
         seen.setdefault(v["name"], []).append(code)
     for name, codes in seen.items():
         if len(codes) > 1:
@@ -168,10 +140,31 @@ def parse_navall(text):
                 out[code]["name"] = f"{name} [{code}]"
     return out
 
+def _now_ist():
+    return datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=5, minutes=30)
 
-# ----------------------------------------------------------------------------- history + maths
+def _prev_bday(d):
+    d -= timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+def expected_nav_date(now=None):
+    now = now or _now_ist()
+    d = now.date()
+    if d.weekday() < 5 and (now.hour, now.minute) >= (23, 30):
+        return d
+    return _prev_bday(d)
+
+def universe_nav_date(uni):
+    eq = [v["date"] for v in uni.values() if v.get("g") and v.get("s")]
+    if eq:
+        return max(eq)
+    dates = [v["date"] for v in uni.values() if v.get("date")]
+    top = max(set(dates), key=dates.count) if dates else None
+    return min(top, expected_nav_date().isoformat()) if top else None
+
 def fetch_history(code, since):
-    """-> (meta, [(date, nav)] ascending). since = date to start from."""
     url = f"{MFAPI_BASE}/mf/{code}?startDate={since.isoformat()}"
     j = json.loads(_text(_http_get(url)))
     rows = []
@@ -186,15 +179,13 @@ def fetch_history(code, since):
     rows.sort()
     return j.get("meta", {}), rows
 
-
 def weekly_grid(start, end):
-    d = start + timedelta(days=(4 - start.weekday()) % 7)      # first Friday >= start
+    d = start + timedelta(days=(4 - start.weekday()) % 7)
     out = []
     while d <= end:
         out.append(d)
         d += timedelta(days=7)
     return out
-
 
 def sample_on_grid(series, grid):
     out, i, last = [], 0, None
@@ -205,9 +196,7 @@ def sample_on_grid(series, grid):
         out.append(last)
     return out
 
-
 def jensen(fund, bench, rf_annual=RISK_FREE, ppy=52):
-    """OLS on weekly excess returns. Returns beta, alpha (% pts p.a.), r2, vol % p.a., sharpe."""
     rf = rf_annual / ppy
     ef = [fund[i + 1] / fund[i] - 1 - rf for i in range(len(fund) - 1)]
     em = [bench[i + 1] / bench[i] - 1 - rf for i in range(len(bench) - 1)]
@@ -225,42 +214,11 @@ def jensen(fund, bench, rf_annual=RISK_FREE, ppy=52):
     return {"beta": beta, "alpha": alpha_w * ppy * 100, "r2": cov * cov / (vm * vf),
             "vol": math.sqrt(vf * ppy) * 100, "sharpe": (mf * ppy) / math.sqrt(vf * ppy)}
 
-
 def cagr(nav0, nav1, d0, d1):
     days = (d1 - d0).days
     return ((nav1 / nav0) ** (365.25 / days) - 1) * 100 if days > 0 and nav0 > 0 else None
 
-
-        if mode == "full" or not cache.get("universe"):
-            try:
-                uni = parse_navall(_text(_http_get(AMFI_NAV_URL, timeout=15, retries=2)))
-            except Exception:
-                # Fallback: build universe from MFapi.in scheme list if AMFI blocks GitHub IPs
-                schemes = json.loads(_text(_http_get(f"{MFAPI_BASE}/mf", timeout=30, retries=2)))
-                today_iso = expected_nav_date().isoformat()
-                uni = {}
-                for item in schemes:
-                    code = str(item.get("schemeCode", "")).strip()
-                    name = re.sub(r"\s+", " ", str(item.get("schemeName", ""))).strip()
-                    if not code.isdigit() or not name:
-                        continue
-                    # MFapi /mf doesn't include category, so infer equity from non-debt/non-ETF names
-                    is_debt = bool(re.search(r"\b(liquid|overnight|gilt|bond|debt|money market|ultra short|low duration|short duration|medium duration|credit risk|banking & psu|arbitrage|fmp|fixed maturity|interval)\b", name, re.I))
-                    cat = "Debt" if is_debt else "Equity"
-                    uni[code] = {
-                        "name": name,
-                        "cat": cat,
-                        "amc": name.split()[0],
-                        "nav": 0.0,
-                        "date": today_iso,
-                        "g": is_direct_growth(name),
-                        "s": sector_of(name, cat),
-                    }
-
-
-
 def pick_benchmark(uni, since):
-    cands = []
     if BENCHMARK_CODE and BENCHMARK_CODE in uni:
         cands = [BENCHMARK_CODE]
     else:
@@ -270,14 +228,13 @@ def pick_benchmark(uni, since):
     for c in cands:
         try:
             _, ser = fetch_history(c, since)
-        except Exception:                                           # noqa: BLE001
+        except Exception:
             continue
         if len(ser) > 500:
             return {"code": c, "name": uni[c]["name"], "series": ser, "as_of": ser[-1][0]}
-    raise RuntimeError("No usable Nifty 50 benchmark found (set RB_BENCHMARK_CODE).")
+    raise RuntimeError("No usable Nifty 50 benchmark found.")
 
-
-def build_analytics(uni, progress=None, sleep=0.12):
+def build_analytics(uni, sleep=0.12):
     probe_from = date.today() - timedelta(days=LOOKBACK_DAYS + 45)
     bench = pick_benchmark(uni, probe_from)
     as_of = bench["as_of"]
@@ -288,22 +245,20 @@ def build_analytics(uni, progress=None, sleep=0.12):
     since = grid[0] - timedelta(days=30)
     cands = [(c, s) for c, s in uni.items() if s["g"] and s["s"]]
     ranked, insufficient, errors, stale = [], [], 0, 0
-    for k, (code, s) in enumerate(cands):
-        if progress:
-            progress(k, len(cands))
+    for code, s in cands:
         try:
-            meta, ser = fetch_history(code, since)
-        except Exception:                                           # noqa: BLE001
+            _, ser = fetch_history(code, since)
+        except Exception:
             errors += 1
             continue
         time.sleep(sleep)
         if not ser:
             continue
-        if (as_of - ser[-1][0]).days > 10:                          # closed / merged / not updating
+        if (as_of - ser[-1][0]).days > 10:
             stale += 1
             continue
         fn = sample_on_grid(ser, grid)
-        if fn[0] is None:                                           # younger than the window
+        if fn[0] is None:
             months = (ser[-1][0] - ser[0][0]).days / 30.44
             insufficient.append({"code": code, "name": s["name"], "sector": s["s"], "amc": s["amc"],
                                  "months": round(months, 1),
@@ -313,6 +268,7 @@ def build_analytics(uni, progress=None, sleep=0.12):
         if not stats:
             continue
         ranked.append({"code": code, "name": s["name"], "amc": s["amc"], "sector": s["s"],
+
                        "cagr3y": round(cagr(fn[0], fn[-1], grid[0], grid[-1]), 2),
                        "alpha": round(stats["alpha"], 2), "beta": round(stats["beta"], 2),
                        "r2": round(stats["r2"], 2), "vol": round(stats["vol"], 1),
