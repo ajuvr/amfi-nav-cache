@@ -33,7 +33,7 @@ from datetime import date, datetime, timedelta
 from flask import Blueprint, jsonify, render_template, request
 
 # ----------------------------------------------------------------------------- config
-AMFI_NAV_URL = "https://www.amfiindia.com"
+AMFI_NAV_URL = "https://amfiindia.com"
 MFAPI_BASE = "https://api.mfapi.in"
 CACHE_PATH = os.environ.get(
     "RB_CACHE_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "rebalancer_cache.json"))
