@@ -231,8 +231,32 @@ def cagr(nav0, nav1, d0, d1):
     return ((nav1 / nav0) ** (365.25 / days) - 1) * 100 if days > 0 and nav0 > 0 else None
 
 
-# ----------------------------------------------------------------------------- analytics build
-_BENCH_RX = re.compile(r"nifty\s*50(?!.*(next|equal|value|momentum|alpha|quality|low|volatility))", re.I)
+        if mode == "full" or not cache.get("universe"):
+            try:
+                uni = parse_navall(_text(_http_get(AMFI_NAV_URL, timeout=15, retries=2)))
+            except Exception:
+                # Fallback: build universe from MFapi.in scheme list if AMFI blocks GitHub IPs
+                schemes = json.loads(_text(_http_get(f"{MFAPI_BASE}/mf", timeout=30, retries=2)))
+                today_iso = expected_nav_date().isoformat()
+                uni = {}
+                for item in schemes:
+                    code = str(item.get("schemeCode", "")).strip()
+                    name = re.sub(r"\s+", " ", str(item.get("schemeName", ""))).strip()
+                    if not code.isdigit() or not name:
+                        continue
+                    # MFapi /mf doesn't include category, so infer equity from non-debt/non-ETF names
+                    is_debt = bool(re.search(r"\b(liquid|overnight|gilt|bond|debt|money market|ultra short|low duration|short duration|medium duration|credit risk|banking & psu|arbitrage|fmp|fixed maturity|interval)\b", name, re.I))
+                    cat = "Debt" if is_debt else "Equity"
+                    uni[code] = {
+                        "name": name,
+                        "cat": cat,
+                        "amc": name.split()[0],
+                        "nav": 0.0,
+                        "date": today_iso,
+                        "g": is_direct_growth(name),
+                        "s": sector_of(name, cat),
+                    }
+
 
 
 def pick_benchmark(uni, since):
