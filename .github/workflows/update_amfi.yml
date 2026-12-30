@@ -2,9 +2,8 @@ name: Daily AMFI NAV Update
 
 on:
   schedule:
-    # Runs Mon-Fri at 23:45 IST (18:15 UTC) after AMFI publishes daily NAVs
     - cron: '15 18 * * 1-5'
-  workflow_dispatch: # Allows you to trigger it manually with the "Run workflow" button
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -32,7 +31,6 @@ jobs:
           OUT=$(python rebalancer.py refresh)
           echo "$OUT"
           [[ "$OUT" == ok* ]]
-
 
       - name: Commit and push updated cache
         run: |
