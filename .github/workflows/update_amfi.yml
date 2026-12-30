@@ -29,8 +29,10 @@ jobs:
         env:
           RB_CACHE_PATH: rebalancer_cache.json
         run: |
-          python rebalancer.py refresh
-          test -f rebalancer_cache.json
+          OUT=$(python rebalancer.py refresh)
+          echo "$OUT"
+          [[ "$OUT" == ok* ]]
+
 
       - name: Commit and push updated cache
         run: |
